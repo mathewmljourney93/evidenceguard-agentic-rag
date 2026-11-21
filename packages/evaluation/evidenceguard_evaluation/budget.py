@@ -31,6 +31,7 @@ from evidenceguard_domain.model_calls import (
 )
 from evidenceguard_evaluation.config import EXIT_BUDGET_PREFLIGHT, refuse
 from evidenceguard_evaluation.pricing import ModelPrice
+from evidenceguard_evaluation.records import MAX_USD, numeric_refusal
 
 QUESTIONS_PER_REVIEW = 8
 STAGES_PER_QUESTION = 2
@@ -45,6 +46,13 @@ class BudgetExhaustedError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("budget_exhausted")
+
+
+def _amounts(*values: Decimal) -> None:
+    """Every amount is a finite, non-negative ``Decimal`` no larger than ``MAX_USD`` (exit 1)."""
+    for value in values:
+        if type(value) is not Decimal or not value.is_finite() or not 0 <= value <= MAX_USD:
+            raise numeric_refusal()
 
 
 def calls_per_review() -> int:
@@ -63,6 +71,9 @@ def check_preflight(
     *, ceiling: Decimal, budget_usd: Decimal, total_cap: Decimal, committed_usd: Decimal
 ) -> None:
     """Refuse with exit 4 when the ceiling exceeds the run budget or the remaining total cap."""
+    _amounts(budget_usd, total_cap, committed_usd)
+    if type(ceiling) is not Decimal or not ceiling.is_finite() or ceiling < 0:
+        raise numeric_refusal()
     if budget_usd <= 0 or ceiling > budget_usd:
         raise refuse("the worst-case ceiling exceeds --budget-usd", EXIT_BUDGET_PREFLIGHT)
     if ceiling + committed_usd > total_cap:
@@ -74,6 +85,7 @@ def check_preflight(
 def require_open_cap(*, total_cap: Decimal, committed_usd: Decimal, budget_usd: Decimal) -> None:
     """The first live check: with no remaining cap (the committed cap is 0) or a non-positive
     run budget, no ceiling can fit, so the run is refused with exit 4 before anything else."""
+    _amounts(total_cap, committed_usd, budget_usd)
     if total_cap - committed_usd <= 0:
         raise refuse(
             "the total spend cap in selection.toml allows no live run", EXIT_BUDGET_PREFLIGHT
@@ -94,6 +106,7 @@ class BudgetGuard:
     """A ``ModelProvider`` that enforces a budget around another provider (module docstring)."""
 
     def __init__(self, provider: ModelProvider, *, price: ModelPrice, budget_usd: Decimal) -> None:
+        _amounts(budget_usd)
         if budget_usd <= 0:
             raise ValueError("budget must be positive")
         self._provider = provider

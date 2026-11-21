@@ -1,5 +1,6 @@
 """M7 (ADR-0029): the worst-case preflight and the budget guard."""
 
+import json
 import shutil
 from decimal import Decimal
 from pathlib import Path
@@ -21,11 +22,14 @@ from evidenceguard_evaluation.budget import (
     BudgetExhaustedError,
     BudgetGuard,
     calls_per_review,
+    check_preflight,
     preflight_ceiling,
+    require_open_cap,
 )
 from evidenceguard_evaluation.cli import RunOptions
+from evidenceguard_evaluation.config import EvaluationRefusal
 from evidenceguard_evaluation.pricing import ModelPrice
-from evidenceguard_evaluation.records import RunContext, build_record
+from evidenceguard_evaluation.records import RunContext, build_record, record_bytes
 from evidenceguard_worker import evaluation_run
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,7 +199,7 @@ def test_a_dirty_tree_is_refused_before_any_call(
     counting = _Counting()
     environment = evaluation_run.Environment(
         root=_tree(tmp_path, "1000000.0"),
-        git=lambda arguments: " M packages/x.py\n?? docs/evaluation/runs/new.json\n",
+        git=lambda arguments: " M packages/x.py\0?? docs/evaluation/runs/new.json\0",
         transport_factory=counting,
     )
     options = RunOptions("live", "clean", None, MODEL, 1, Decimal("1000000"), 60)
@@ -204,4 +208,84 @@ def test_a_dirty_tree_is_refused_before_any_call(
 
 
 def test_changes_only_under_the_runs_directory_are_allowed() -> None:
-    evaluation_run.require_clean_tree(lambda arguments: "?? docs/evaluation/runs/a.json\n")
+    evaluation_run.require_clean_tree(lambda arguments: "?? docs/evaluation/runs/a.json\0")
+
+
+# --- the zero cap and committed records (changes after review) ----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("spent", "code"),
+    [("0.000000", 4), ("-5", 1), ("-Infinity", 1), ("NaN", 1), ("1e9", 1), (" 5", 1)],
+)
+def test_the_zero_cap_refuses_whatever_committed_records_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    spent: str,
+    code: int,
+) -> None:
+    monkeypatch.delenv("EG_ANTHROPIC_API_KEY", raising=False)
+    root = _tree(tmp_path, "0.0")
+    context = RunContext(
+        run_id="r",
+        suite="live",
+        variant="clean",
+        created_at="2026-11-20T00:00:00Z",
+        git_sha="unknown",
+        corpus_digest="c" * 64,
+        template_digest="t" * 64,
+        prompt_digests={"verifier": "v" * 64},
+        model_requested=MODEL,
+        runs=1,
+        anchors={},
+    )
+    totals = {
+        "budget_usd": "1.000000",
+        "spent_usd": "0.000000",
+        "dispatched_calls": 0,
+        "refused_calls": 0,
+        "stopped": False,
+    }
+    data = record_bytes(build_record(context, [], budget=totals))
+    data = data.replace(b'"spent_usd":"0.000000"', b'"spent_usd":' + json.dumps(spent).encode())
+    runs = root / "docs" / "evaluation" / "runs"
+    runs.mkdir(parents=True)
+    (runs / "earlier.json").write_bytes(data)
+    counting = _Counting()
+    environment = evaluation_run.Environment(
+        root=root, git=lambda arguments: "", transport_factory=counting
+    )
+    options = RunOptions("live", "clean", None, MODEL, 1, Decimal("5"), 60)
+    assert evaluation_run.run_suite(options, environment) == code
+    assert counting.built == 0
+    err = capsys.readouterr().err
+    assert spent.strip() not in err or spent == "0.000000"
+
+
+@pytest.mark.parametrize(
+    "amounts",
+    [
+        {"total_cap": Decimal("NaN")},
+        {"total_cap": Decimal("-1")},
+        {"committed_usd": Decimal("-Infinity")},
+        {"committed_usd": Decimal("-5")},
+        {"budget_usd": Decimal("Infinity")},
+        {"budget_usd": Decimal("1e9")},
+    ],
+)
+def test_the_cap_checks_parse_their_amounts(amounts: dict[str, Decimal]) -> None:
+    values = {"total_cap": Decimal(0), "committed_usd": Decimal(0), "budget_usd": Decimal(5)}
+    values.update(amounts)
+    with pytest.raises(EvaluationRefusal) as refused:
+        require_open_cap(**values)
+    assert refused.value.exit_code == 1
+    with pytest.raises(EvaluationRefusal) as refused:
+        check_preflight(ceiling=Decimal(1), **values)
+    assert refused.value.exit_code == 1
+
+
+def test_the_guard_refuses_an_invalid_budget() -> None:
+    for value in (Decimal("NaN"), Decimal("Infinity"), Decimal("-1"), Decimal("1e9")):
+        with pytest.raises(EvaluationRefusal):
+            BudgetGuard(_Inner(), price=PRICE, budget_usd=value)

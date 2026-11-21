@@ -5,6 +5,12 @@ key set and every value a fixed type (``validate_record``); anything else is ref
 and on read, so a record can never carry a key, a header, raw response text, a Verifier
 rationale or exception text: there is no field for them.
 
+Numeric fields are validated strictly (``parse_money``, ``_check``): a money field is a plain
+decimal string (digits, an optional point and at most 6 decimals, at most ``MAX_USD``); every
+integer is between 0 and ``MAX_COUNT``; a fraction's denominator is positive; JSON floats and the
+constants NaN and Infinity are refused while parsing. Such a refusal is exit 1 with a fixed
+message that never echoes the value.
+
 Canonical JSON follows M4e (sorted keys, compact separators, ASCII, no NaN). ``record_sha256``
 covers the whole record without itself; ``deterministic_sha256`` additionally leaves out the
 run id, the creation time and every latency. It is equal for two runs only when retrieval ties
@@ -14,6 +20,7 @@ random per seeded database, so tied chunks can reorder between runs on fresh dat
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -21,7 +28,7 @@ from fractions import Fraction
 from typing import Any
 
 from evidenceguard_evaluation import metrics
-from evidenceguard_evaluation.config import refuse
+from evidenceguard_evaluation.config import EXIT_RUNTIME, EvaluationRefusal, refuse
 
 SCHEMA = "evidenceguard.eval-run.v1"
 EMBEDDINGS = "hash (lexical baseline, not semantic)"
@@ -33,6 +40,11 @@ NONDETERMINISTIC_KEYS = frozenset({"run_id", "created_at", "latency_ms", "latenc
 DIGEST_KEYS = ("record_sha256", "deterministic_sha256")
 
 Spec = Any
+MAX_USD = Decimal(1_000_000)
+MAX_COUNT = 10**12
+MAX_INTEGER_DIGITS = len(str(MAX_COUNT))
+_MONEY_TEXT = re.compile(r"[0-9]{1,7}(?:\.[0-9]{1,6})?")
+NUMERIC_REFUSAL = "run record: a numeric field is invalid"
 CONTRACT_STAMP = "NOT a quality measurement of Claude or semantic retrieval"
 
 
@@ -43,6 +55,24 @@ class RetrievedItem:
     chunk_id: str
     ref: str
     text: str
+
+
+def numeric_refusal() -> EvaluationRefusal:
+    """The fixed refusal for an invalid numeric field (exit 1; the value is never echoed)."""
+    return refuse(NUMERIC_REFUSAL, EXIT_RUNTIME)
+
+
+def parse_money(value: object) -> Decimal:
+    """A money field: a plain decimal string, finite, between 0 and ``MAX_USD``."""
+    if type(value) is not str or _MONEY_TEXT.fullmatch(value) is None:
+        raise numeric_refusal()
+    number = Decimal(value)
+    if not number.is_finite() or number < 0 or number > MAX_USD:
+        raise numeric_refusal()
+    return number
+
+
+MONEY: Spec = ("money", None)
 
 
 def _nullable(spec: Spec) -> Spec:
@@ -81,7 +111,7 @@ CALL: Spec = {
     "input_tokens": _nullable(int),
     "output_tokens": _nullable(int),
     "latency_ms": _nullable(int),
-    "cost_usd": _nullable(str),
+    "cost_usd": _nullable(MONEY),
 }
 REVIEW: Spec = {
     "run": int,
@@ -128,13 +158,13 @@ METRICS: Spec = {
     "injection": {"injected_flip_rate": FRACTION, "clean_flip_rate": FRACTION},
     "latency": LATENCY,
     "tokens": {"input": int, "output": int},
-    "cost_usd_per_review": _nullable(str),
-    "cost_usd_per_question": _nullable(str),
+    "cost_usd_per_review": _nullable(MONEY),
+    "cost_usd_per_question": _nullable(MONEY),
 }
 BUDGET: Spec = _nullable(
     {
-        "budget_usd": str,
-        "spent_usd": str,
+        "budget_usd": MONEY,
+        "spent_usd": MONEY,
         "dispatched_calls": int,
         "refused_calls": int,
         "stopped": bool,
@@ -177,6 +207,9 @@ RECORD: Spec = {
 def _check(value: Any, spec: Spec, path: str) -> None:
     if isinstance(spec, tuple):
         kind, inner = spec
+        if kind == "money":
+            parse_money(value)
+            return
         if kind == "nullable":
             if value is not None:
                 _check(value, inner, path)
@@ -199,9 +232,13 @@ def _check(value: Any, spec: Spec, path: str) -> None:
             raise refuse(f"run record: {path} has unknown or missing fields")
         for key, inner in spec.items():
             _check(value[key], inner, f"{path}.{key}")
+        if set(spec) == {"numerator", "denominator"} and value["denominator"] < 1:
+            raise numeric_refusal()
         return
     if type(value) is not spec:
         raise refuse(f"run record: {path} has the wrong type")
+    if spec is int and not 0 <= value <= MAX_COUNT:
+        raise numeric_refusal()
 
 
 def validate_record(record: Mapping[str, Any]) -> None:
@@ -250,12 +287,28 @@ def record_bytes(record: Mapping[str, Any]) -> bytes:
     return canonical_json(record) + b"\n"
 
 
+def _no_float(text: str) -> Any:
+    """Records hold no JSON float and no NaN or Infinity constant."""
+    raise numeric_refusal()
+
+
+def _bounded_int(text: str) -> int:
+    if text.startswith("-") or len(text) > MAX_INTEGER_DIGITS:
+        raise numeric_refusal()
+    return int(text)
+
+
 def parse_record(data: bytes) -> dict[str, Any]:
     """Parse and validate a record file, including both digests."""
     if len(data) > MAX_RECORD_BYTES:
         raise refuse("run record is too large")
     try:
-        record = json.loads(data.decode("ascii"))
+        record = json.loads(
+            data.decode("ascii"),
+            parse_float=_no_float,
+            parse_int=_bounded_int,
+            parse_constant=_no_float,
+        )
     except (UnicodeDecodeError, ValueError):
         raise refuse("run record is not valid JSON") from None
     if type(record) is not dict:
@@ -664,6 +717,10 @@ def committed_cost(records: Sequence[Mapping[str, Any]]) -> Decimal:
     total = Decimal(0)
     for record in records:
         budget = record.get("budget")
-        if record.get("suite") == "live" and isinstance(budget, dict):
-            total += Decimal(budget["spent_usd"])
+        if record.get("suite") == "live" and budget is not None:
+            if not isinstance(budget, Mapping):
+                raise numeric_refusal()
+            total += parse_money(budget.get("spent_usd"))  # parsed again: defensive
+    if not total.is_finite() or total < 0:
+        raise numeric_refusal()
     return total
