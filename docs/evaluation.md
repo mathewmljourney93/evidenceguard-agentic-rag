@@ -94,7 +94,9 @@ eg-eval report RUN... [--select] [--format md|readme] [--write]
 
 `report --format readme --write` regenerates the marker block in this file from the given
 committed live runs; a test checks that the block equals that regeneration. `README.md` holds no
-block and no evaluation status, only a pointer to this file.
+block and no evaluation status, only a pointer to this file. Run paths for the block are
+repo-relative files directly under `docs/evaluation/runs` (for example
+`docs/evaluation/runs/<name>.json`); any other path is refused with exit 3.
 
 ### Exit codes
 
@@ -110,7 +112,9 @@ block and no evaluation status, only a pointer to this file.
 
 No option takes a secret; the key is read from `EG_ANTHROPIC_API_KEY` only. Records hold only
 allowlisted typed fields: never a key, header, raw response text, Verifier rationale or
-exception text.
+exception text. Money fields are plain decimal strings (at most 6 decimals, at most 1000000) and
+integers are non-negative and bounded; a record with any other numeric value is refused with
+exit 1.
 
 ## Not built yet
 

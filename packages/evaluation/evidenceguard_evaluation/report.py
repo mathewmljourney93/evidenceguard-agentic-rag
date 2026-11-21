@@ -13,6 +13,7 @@
   status never lives in the README).
 """
 
+import re
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from fractions import Fraction
@@ -24,6 +25,10 @@ BEGIN = "<!-- eg-eval:begin -->"
 END = "<!-- eg-eval:end -->"
 NO_RUNS = "No committed live runs yet."
 NOT_MEASURED = "not measured: no labels"
+RUN_PATH = re.compile(r"docs/evaluation/runs/[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.json")
+"""The only shape of a run path written into the block: repo-relative, forward slashes, directly
+under docs/evaluation/runs, so it can hold no ``..`` part, backslash, drive or Markdown syntax."""
+PATH_REFUSAL = "a run path must be a repo-relative file directly under docs/evaluation/runs"
 
 Named = tuple[str, Mapping[str, Any]]
 
@@ -137,6 +142,8 @@ def select_model(records: Sequence[Named], selection: Selection) -> str | None:
 def readme_block(records: Sequence[Named]) -> str:
     """The generated block, markers included (module docstring)."""
     live = sorted(live_records(records), key=lambda item: item[0])
+    if any(RUN_PATH.fullmatch(path) is None for path, _ in live):
+        raise refuse(PATH_REFUSAL)
     lines = [BEGIN]
     if not live:
         lines.append(NO_RUNS)

@@ -20,7 +20,7 @@ import argparse
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import NoReturn
 
@@ -33,7 +33,7 @@ from evidenceguard_evaluation.config import (
     EvaluationRefusal,
     parse_selection,
 )
-from evidenceguard_evaluation.records import parse_record
+from evidenceguard_evaluation.records import parse_money, parse_record
 
 PROG = "eg-eval"
 USAGE_ERROR_MESSAGE = f"{PROG}: error: invalid arguments; run with --help for usage\n"
@@ -70,13 +70,11 @@ Runner = Callable[[RunOptions], int]
 
 
 def _budget(text: str) -> Decimal:
+    """A plain decimal amount in the run-record money format (``records.parse_money``)."""
     try:
-        value = Decimal(text)
-    except InvalidOperation:
+        return parse_money(text)
+    except EvaluationRefusal:
         raise argparse.ArgumentTypeError("invalid") from None
-    if not value.is_finite() or value < 0:
-        raise argparse.ArgumentTypeError("invalid")
-    return value
 
 
 def _bounded(high: int) -> Callable[[str], int]:
@@ -114,7 +112,7 @@ def parser() -> argparse.ArgumentParser:
         help="overall deadline (default: 60)",
     )
     show = commands.add_parser("report", help="report run records", allow_abbrev=False)
-    show.add_argument("records", nargs="*", type=Path, metavar="RUN")
+    show.add_argument("records", nargs="*", metavar="RUN")
     show.add_argument("--select", action="store_true", help="apply the selection rule")
     show.add_argument("--format", choices=("md", "readme"), default="md")
     show.add_argument(
@@ -154,10 +152,29 @@ def _run_options(args: argparse.Namespace, root: Path) -> RunOptions | None:
     )
 
 
+def block_record_path(text: str, root: Path) -> Path:
+    """A run path for the docs/evaluation.md block: exactly ``report.RUN_PATH`` as typed (no
+    absolute path, ``..`` part or backslash), and still directly inside docs/evaluation/runs
+    after symlinks are resolved. Returns the file to read; refusals are exit 3."""
+    if report.RUN_PATH.fullmatch(text) is None:
+        raise EvaluationRefusal(report.PATH_REFUSAL)
+    runs = (root / RUNS_DIRECTORY).resolve()
+    target = (root / text).resolve()
+    if target.parent != runs or not target.is_file():
+        raise EvaluationRefusal(report.PATH_REFUSAL)
+    return target
+
+
 def _report(args: argparse.Namespace, root: Path) -> int:
     named = []
-    for path in args.records:
-        named.append((path.as_posix(), parse_record(path.read_bytes())))
+    for text in args.records:
+        if args.format == "readme":
+            source = block_record_path(text, root)
+            name = text
+        else:
+            source = Path(text)
+            name = source.as_posix()
+        named.append((name, parse_record(source.read_bytes())))
     if args.select:
         selection = parse_selection((root / SELECTION_FILE).read_bytes())
         chosen = report.select_model(named, selection)

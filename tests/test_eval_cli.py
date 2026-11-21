@@ -8,8 +8,10 @@ from typing import Any
 
 import pytest
 
-from evidenceguard_evaluation import cli
+from evidenceguard_evaluation import cli, report
 from evidenceguard_evaluation.cli import RunOptions
+from evidenceguard_evaluation.config import EvaluationRefusal
+from evidenceguard_evaluation.records import RunContext, build_record, parse_record, record_bytes
 from evidenceguard_worker import evaluation_run
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -193,3 +195,98 @@ def test_report_write_rewrites_only_the_docs_block(tmp_path: Path) -> None:
         "<!-- eg-eval:end -->\n"
     )
     assert readme.read_text(encoding="utf-8") == "# Readme\n\nEvaluation: see docs.\n"
+
+
+# --- run paths written into the docs block (changes after review) -------------------------------
+
+
+def _live_record() -> bytes:
+    context = RunContext(
+        run_id="r",
+        suite="live",
+        variant="clean",
+        created_at="2026-11-20T00:00:00Z",
+        git_sha="0" * 40,
+        corpus_digest="c" * 64,
+        template_digest="t" * 64,
+        prompt_digests={"verifier": "v" * 64},
+        model_requested="model-a-20260101",
+        runs=1,
+        anchors={},
+    )
+    return record_bytes(build_record(context, []))
+
+
+DOCS_TEXT = (
+    "# Evaluation\n\n<!-- eg-eval:begin -->\nNo committed live runs yet.\n<!-- eg-eval:end -->\n"
+)
+
+
+def _docs_tree(tmp_path: Path) -> Path:
+    runs = tmp_path / "docs" / "evaluation" / "runs"
+    runs.mkdir(parents=True)
+    (runs / "a.json").write_bytes(_live_record())
+    (tmp_path / "docs" / "evaluation.md").write_text(DOCS_TEXT, encoding="utf-8")
+    (tmp_path / "outside.json").write_bytes(_live_record())
+    return tmp_path
+
+
+def test_a_repo_relative_run_path_is_written_into_the_docs_block(tmp_path: Path) -> None:
+    root = _docs_tree(tmp_path)
+    argv = ["report", "--format", "readme", "--write", "docs/evaluation/runs/a.json"]
+    assert cli.main(argv, runner=_Runner(), root=root) == 0
+    text = (root / "docs" / "evaluation.md").read_text(encoding="utf-8")
+    assert "| `docs/evaluation/runs/a.json` | model-a-20260101 |" in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "ABSOLUTE",
+        "docs/evaluation/runs/../../outside.json",
+        "docs/evaluation/runs/../runs/a.json",
+        "./docs/evaluation/runs/a.json",
+        "docs//evaluation/runs/a.json",
+        "docs\\evaluation\\runs\\a.json",
+        "docs/evaluation/runs\\a.json",
+        "docs/evaluation/runs/sub/a.json",
+        "docs/evaluation/runs/a.txt",
+        "docs/evaluation/runs/a`b.json",
+        "docs/evaluation/runs/a|b.json",
+        "docs/evaluation/runs/missing.json",
+        "outside.json",
+    ],
+)
+def test_other_run_paths_are_refused_for_the_docs_block(
+    tmp_path: Path, path: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _docs_tree(tmp_path)
+    if path == "ABSOLUTE":
+        path = str(root / "docs" / "evaluation" / "runs" / "a.json")
+    argv = ["report", "--format", "readme", "--write", path]
+    assert cli.main(argv, runner=_Runner(), root=root) == 3
+    assert (root / "docs" / "evaluation.md").read_text(encoding="utf-8") == DOCS_TEXT
+    err = capsys.readouterr().err
+    assert "directly under docs/evaluation/runs" in err and path not in err
+
+
+def test_a_symlink_leading_out_of_the_runs_directory_is_refused(tmp_path: Path) -> None:
+    root = _docs_tree(tmp_path)
+    link = root / "docs" / "evaluation" / "runs" / "link.json"
+    try:
+        link.symlink_to(root / "outside.json")
+    except OSError:
+        pytest.skip("symlinks are not available here")
+    argv = ["report", "--format", "readme", "--write", "docs/evaluation/runs/link.json"]
+    assert cli.main(argv, runner=_Runner(), root=root) == 3
+    assert (root / "docs" / "evaluation.md").read_text(encoding="utf-8") == DOCS_TEXT
+
+
+def test_the_block_generator_checks_the_path_shape_too() -> None:
+    record = parse_record(_live_record())
+    assert "docs/evaluation/runs/a.json" in report.readme_block(
+        [("docs/evaluation/runs/a.json", record)]
+    )
+    for path in ("/abs/a.json", "docs/evaluation/runs/../a.json", "a.json", "docs\\a.json"):
+        with pytest.raises(EvaluationRefusal):
+            report.readme_block([(path, record)])
