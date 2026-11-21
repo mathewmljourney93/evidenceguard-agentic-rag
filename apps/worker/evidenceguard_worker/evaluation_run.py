@@ -186,15 +186,53 @@ def _git_sha(git: GitRunner) -> str:
     return value if re.fullmatch(r"[0-9a-f]{40}", value) else "unknown"
 
 
+RUNS_PARTS = tuple(cli.RUNS_DIRECTORY.parts)
+"""``("docs", "evaluation", "runs")``: the only place a live run may find changes."""
+
+
+def _porcelain_paths(out: str) -> list[str]:
+    """Every path in ``git status --porcelain=v1 -z`` output. Entries are NUL-separated and
+    never quoted; a rename or copy entry (``R`` or ``C`` in its status) is followed by a second
+    field holding the original path, so both paths are returned. Unreadable output is exit 3."""
+    fields = out.split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    paths: list[str] = []
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if len(entry) < 4 or entry[2] != " ":
+            raise refuse("git status output could not be read")
+        status = entry[:2]
+        paths.append(entry[3:])
+        if "R" in status or "C" in status:
+            if index >= len(fields) or not fields[index]:
+                raise refuse("git status output could not be read")
+            paths.append(fields[index])
+            index += 1
+    return paths
+
+
+def _inside_runs(path: str) -> bool:
+    parts = path.split("/")
+    return (
+        "\\" not in path
+        and path.isprintable()
+        and len(parts) > len(RUNS_PARTS)
+        and tuple(parts[: len(RUNS_PARTS)]) == RUNS_PARTS
+        and all(part not in ("", ".", "..") for part in parts)
+    )
+
+
 def require_clean_tree(git: GitRunner) -> None:
-    """Live runs need a clean working tree outside ``docs/evaluation/runs`` (exit 3)."""
-    out = git(["status", "--porcelain=v1", "--untracked-files=all"])
+    """Live runs need a clean working tree outside ``docs/evaluation/runs`` (exit 3): every
+    changed, renamed, copied or untracked path must lie inside it, on both sides of a rename."""
+    out = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
     if out is None:
         raise refuse("git status is unavailable; live runs need a git checkout")
-    allowed = cli.RUNS_DIRECTORY.as_posix() + "/"
-    for line in out.splitlines():
-        path = line[3:].strip().strip('"')
-        if line.strip() and not path.startswith(allowed):
+    for path in _porcelain_paths(out):
+        if not _inside_runs(path):
             raise refuse("the working tree has changes outside docs/evaluation/runs")
 
 
@@ -844,7 +882,7 @@ def _execute(options: cli.RunOptions, environment: Environment) -> int:
             )
             reviews, stopped = live_reviews(run, setup, guard, options)
             budget = {
-                "budget_usd": format(options.budget_usd, "f"),
+                "budget_usd": format(options.budget_usd.quantize(Decimal("0.000001")), "f"),
                 "spent_usd": format(guard.totals.spent_usd.quantize(Decimal("0.000001")), "f"),
                 "dispatched_calls": guard.totals.dispatched_calls,
                 "refused_calls": guard.totals.refused_calls,

@@ -26,6 +26,7 @@ from evidenceguard_evaluation.records import (
     RunContext,
     build_record,
     canonical_json,
+    committed_cost,
     parse_record,
     record_bytes,
     validate_record,
@@ -265,7 +266,169 @@ def test_canary_key_never_appears_in_record_labels_or_logs(
 
 def test_a_dirty_tree_is_refused() -> None:
     with pytest.raises(EvaluationRefusal) as refused:
-        evaluation_run.require_clean_tree(lambda arguments: " M README.md\n")
+        evaluation_run.require_clean_tree(lambda arguments: " M README.md\0")
     assert refused.value.exit_code == 3
     with pytest.raises(EvaluationRefusal):
         evaluation_run.require_clean_tree(lambda arguments: None)
+
+
+# --- numeric fields are validated strictly (changes after review) ------------------------------
+
+BUDGET = {
+    "budget_usd": "1.000000",
+    "spent_usd": "0.500000",
+    "dispatched_calls": 1,
+    "refused_calls": 0,
+    "stopped": False,
+}
+
+
+def _budgeted() -> bytes:
+    return record_bytes(build_record(_context(), [_review()], budget=BUDGET))
+
+
+def _numeric_refusal(data: bytes, value: bytes) -> None:
+    with pytest.raises(EvaluationRefusal) as refused:
+        parse_record(data)
+    assert refused.value.exit_code == 1
+    assert refused.value.message == "run record: a numeric field is invalid"
+    assert value.decode("ascii", errors="replace") not in refused.value.message
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "-1",
+        "-0.5",
+        "+1",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "inf",
+        "1e3",
+        "1E+400",
+        "1e-7",
+        " 1",
+        "1 ",
+        "1\n",
+        "",
+        ".5",
+        "1.",
+        "1.0000001",
+        "1000000.000001",
+        "9999999",
+        "0x10",
+        "1_0",
+        chr(0xFF11),  # a non-ASCII digit
+    ],
+)
+def test_a_money_field_must_be_a_plain_bounded_decimal_string(shape: str) -> None:
+    raw = json.dumps(shape).encode("ascii")
+    data = _budgeted().replace(b'"spent_usd":"0.500000"', b'"spent_usd":' + raw)
+    _numeric_refusal(data, raw)
+
+
+@pytest.mark.parametrize(
+    "raw", [b"0.5", b"-1", b"NaN", b"Infinity", b"-Infinity", b"1e400", b"5", b"1" * 20]
+)
+def test_json_numbers_and_constants_are_refused_in_money_fields(raw: bytes) -> None:
+    data = _budgeted().replace(b'"spent_usd":"0.500000"', b'"spent_usd":' + raw)
+    with pytest.raises(EvaluationRefusal) as refused:
+        parse_record(data)
+    assert refused.value.exit_code in (1, 3)  # numeric refusal, or a wrong type (exit 3)
+    assert raw.decode("ascii") not in refused.value.message
+
+
+@pytest.mark.parametrize("raw", [b"-1", b"NaN", b"Infinity", b"-Infinity", b"1.5", b"1" * 14])
+def test_integer_fields_are_non_negative_and_bounded(raw: bytes) -> None:
+    data = _budgeted().replace(b'"input_tokens":10', b'"input_tokens":' + raw)
+    assert data != _budgeted()
+    _numeric_refusal(data, raw)
+
+
+def test_written_records_are_validated_the_same_way() -> None:
+    record = build_record(_context(), [_review()], budget=BUDGET)
+    for field, value in (("spent_usd", "-1"), ("budget_usd", "1e9"), ("spent_usd", "NaN")):
+        odd = json.loads(json.dumps(record))
+        odd["budget"][field] = value
+        with pytest.raises(EvaluationRefusal) as refused:
+            validate_record(odd)
+        assert refused.value.exit_code == 1
+    odd = json.loads(json.dumps(record))
+    odd["metrics"]["recall_at_5"] = {"numerator": 1, "denominator": 0}
+    with pytest.raises(EvaluationRefusal) as refused:
+        validate_record(odd)
+    assert refused.value.exit_code == 1
+    calls = json.loads(json.dumps(record))
+    calls["reviews"][0]["calls"][0]["cost_usd"] = "-0.000001"
+    with pytest.raises(EvaluationRefusal):
+        validate_record(calls)
+
+
+def test_committed_cost_parses_every_amount_again() -> None:
+    good = build_record(_context(), [_review()], budget=BUDGET)
+    assert committed_cost([good, good]) == Decimal("1.000000")
+    for value in ("-5", "NaN", "1e3", " 1", 7):
+        odd = {"suite": "live", "budget": {**BUDGET, "spent_usd": value}}
+        with pytest.raises(EvaluationRefusal) as refused:
+            committed_cost([good, odd])
+        assert refused.value.exit_code == 1
+    with pytest.raises(EvaluationRefusal):
+        committed_cost([{"suite": "live", "budget": "1"}])
+    assert committed_cost([{"suite": "contract", "budget": None}]) == Decimal(0)
+
+
+# --- the clean-tree check reads NUL-separated porcelain output (changes after review) ---------
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "",
+        "?? docs/evaluation/runs/a.json\0",
+        " M docs/evaluation/runs/a.json\0?? docs/evaluation/runs/b.json\0",
+        "R  docs/evaluation/runs/b.json\0docs/evaluation/runs/a.json\0",
+        "C  docs/evaluation/runs/c.json\0docs/evaluation/runs/a.json\0",
+        '?? docs/evaluation/runs/a "quoted" name.json\0',
+        "?? docs/evaluation/runs/a -> b.json\0",
+    ],
+)
+def test_changes_inside_the_runs_directory_are_allowed(out: str) -> None:
+    seen: list[list[str]] = []
+
+    def git(arguments: Any) -> str:
+        seen.append(list(arguments))
+        return out
+
+    evaluation_run.require_clean_tree(git)
+    assert seen == [["status", "--porcelain=v1", "-z", "--untracked-files=all"]]
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "?? notes.txt\0",
+        " M README.md\0",
+        "R  docs/evaluation/runs/a.json\0README.md\0",
+        "R  README.md\0docs/evaluation/runs/a.json\0",
+        "C  docs/evaluation/runs/a.json\0packages/x.py\0",
+        " R docs/evaluation/runs/a.json\0README.md\0",
+        "R  docs/evaluation/runs/a.json\0",
+        "R  docs/evaluation/runs/a.json\0\0",
+        '?? "docs/evaluation/runs/a.json"\0',
+        "?? docs/evaluation/runs/../../README.md\0",
+        "?? docs/evaluation/runs/./a.json\0",
+        "?? docs/evaluation/runs//a.json\0",
+        "?? docs/evaluation/runs\0",
+        "?? docs/evaluation/runs-old/a.json\0",
+        "?? docs\\evaluation\\runs\\a.json\0",
+        "?? /docs/evaluation/runs/a.json\0",
+        "garbage\0",
+        "?? docs/evaluation/runs/a.json\n?? README.md\n",
+    ],
+)
+def test_changes_outside_the_runs_directory_are_refused(out: str) -> None:
+    with pytest.raises(EvaluationRefusal) as refused:
+        evaluation_run.require_clean_tree(lambda arguments: out)
+    assert refused.value.exit_code == 3
+    assert "README" not in refused.value.message and "notes" not in refused.value.message
