@@ -32,7 +32,8 @@ so the live runs, the annotation workflow and the Verifier probe are deferred.
 
 ## Consequences
 
-Reproducible, auditable model choice once a cap exists; Voyage quality stays unmeasured; small n
+Auditable model choice once a cap exists (run records are hashed, but retrieval ties depend on
+seeded chunk ids, so a run digest does not repeat across fresh databases); Voyage quality stays unmeasured; small n
 gives wide intervals, reported as such. At v0.1 the M7 acceptance items "live runs and
 annotations are committed" and the D10 choice are not met.
 
